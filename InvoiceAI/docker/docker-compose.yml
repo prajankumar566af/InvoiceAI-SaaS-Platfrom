@@ -1,0 +1,117 @@
+# docker-compose.yml — Full production stack
+version: '3.9'
+
+services:
+  # ─── PostgreSQL ────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: invoiceai_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: invoiceai_db
+      POSTGRES_USER: invoiceai
+      POSTGRES_PASSWORD: postgres123
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U invoiceai"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis ─────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: invoiceai_redis
+    restart: unless-stopped
+    command: redis-server --requirepass redis123 --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ─── Backend API ────────────────────────────────────────────
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: invoiceai_api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://invoiceai:postgres123@postgres:5432/invoiceai_db
+      REDIS_URL: redis://:redis123@redis:6379
+    env_file:
+      - ./backend/.env.production
+    ports:
+      - "5000:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─── Worker (BullMQ) ────────────────────────────────────────
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.worker
+    container_name: invoiceai_worker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://invoiceai:postgres123@postgres:5432/invoiceai_db
+      REDIS_URL: redis://:redis123@redis:6379
+    #env_file:
+     # - ./backend/.env.production
+    depends_on:
+      - api
+    volumes:
+      - ./logs:/app/logs
+
+  # ─── Nginx ─────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: invoiceai_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/nginx/ssl:/etc/nginx/ssl:ro
+      - certbot_www:/var/www/certbot
+    depends_on:
+      - api
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+
+  # ─── Certbot (SSL) ──────────────────────────────────────────
+  certbot:
+    image: certbot/certbot
+    container_name: invoiceai_certbot
+    volumes:
+      - ./docker/nginx/ssl:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+    command: certonly --webroot --webroot-path=/var/www/certbot --email admin@yourdomain.com --agree-tos --no-eff-email -d api.yourdomain.com
+
+volumes:
+  postgres_data:
+  redis_data:
+  certbot_www:
